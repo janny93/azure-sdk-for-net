@@ -18,6 +18,7 @@ namespace Azure.Monitor.OpenTelemetry.Exporter
         public bool EnablePerformanceCounters { get { throw null; } set { } }
         public bool EnableStandardMetrics { get { throw null; } set { } }
         public bool EnableTraceBasedLogsSampler { get { throw null; } set { } }
+        public bool EnableTraceExport { get { throw null; } set { } }
         public float SamplingRatio { get { throw null; } set { } }
         public string StorageDirectory { get { throw null; } set { } }
         public double? TracesPerSecond { get { throw null; } set { } }

@@ -61,6 +61,15 @@ namespace Azure.Monitor.OpenTelemetry.AspNetCore
         public bool EnablePerformanceCounters { get; set; } = true;
 
         /// <summary>
+        /// Gets or sets a value indicating whether the distro's direct Azure Monitor trace export is enabled.
+        /// Default is true.
+        /// </summary>
+        /// <remarks>
+        /// This option does not disable manually registered processors or manually constructed exporters.
+        /// </remarks>
+        public bool EnableTraceExport { get; set; } = true;
+
+        /// <summary>
         /// Enables or disables filtering logs based on trace sampling decisions.
         /// </summary>
         /// <remarks>
@@ -107,6 +116,7 @@ namespace Azure.Monitor.OpenTelemetry.AspNetCore
             exporterOptions.TracesPerSecond = TracesPerSecond;
             exporterOptions.StorageDirectory = StorageDirectory;
             exporterOptions.EnableLiveMetrics = EnableLiveMetrics;
+            exporterOptions.EnableTraceExport = EnableTraceExport;
             exporterOptions.EnableStandardMetrics = EnableStandardMetrics;
             exporterOptions.EnablePerformanceCounters = EnablePerformanceCounters;
             exporterOptions.EnableTraceBasedLogsSampler = EnableTraceBasedLogsSampler;

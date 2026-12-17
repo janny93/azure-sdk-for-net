@@ -4,6 +4,8 @@
 
 ### Features Added
 
+- Added `AzureMonitorExporterOptions.EnableTraceExport` to control direct trace export when using `UseAzureMonitorExporter`.
+
 ### Breaking Changes
 
 ### Bugs Fixed

@@ -12,6 +12,23 @@ namespace Azure.Monitor.OpenTelemetry.Exporter.Tests
     public class DefaultAzureMonitorExporterOptionsTests
     {
         [Fact]
+        public void Configure_TraceExportFromConfiguration()
+        {
+            // Arrange - Set the switch in the standalone exporter's configuration section
+            IConfigurationRoot configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["AzureMonitorExporter:EnableTraceExport"] = "false"
+            }).Build();
+            var options = new AzureMonitorExporterOptions();
+
+            // Act
+            new DefaultAzureMonitorExporterOptions(configuration).Configure(options);
+
+            // Assert
+            Assert.False(options.EnableTraceExport);
+        }
+
+        [Fact]
         public void Configure_Sampler_From_IConfiguration_FixedPercentage()
         {
             string? prevSampler = Environment.GetEnvironmentVariable("OTEL_TRACES_SAMPLER");

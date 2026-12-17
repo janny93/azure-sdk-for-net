@@ -80,6 +80,8 @@ The following example demonstrates how to add the `AzureMonitorExporter` to your
 To use this API, you need to add OpenTelemetry to a `ServiceCollection`.
 This approach will also enable LiveMetrics.
 LiveMetrics can be disabled by setting `options.EnableLiveMetrics = false`.
+Direct trace export can be disabled by setting `options.EnableTraceExport = false`.
+This setting controls automatic registration by `UseAzureMonitorExporter`; it does not disable manually registered processors or exporters constructed with `AzureMonitorExporterOptions`.
 
 ```csharp
 appBuilder.Services.AddOpenTelemetry()

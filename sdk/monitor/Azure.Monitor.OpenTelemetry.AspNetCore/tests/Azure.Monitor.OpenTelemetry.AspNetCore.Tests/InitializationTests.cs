@@ -3,6 +3,8 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -10,9 +12,12 @@ using Azure.Monitor.OpenTelemetry.Exporter;
 using Azure.Monitor.OpenTelemetry.Exporter.Internals.Platform;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using OpenTelemetry;
 using OpenTelemetry.Trace;
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Logs;
+using OpenTelemetry.Resources;
 using Xunit;
 using System.Linq;
 
@@ -176,29 +181,349 @@ namespace Azure.Monitor.OpenTelemetry.AspNetCore.Tests
         }
 
         [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public async Task VerifyUseAzureMonitor(bool enableLiveMetrics)
+        [InlineData(true, true)]
+        [InlineData(false, true)]
+        [InlineData(true, false)]
+        [InlineData(false, false)]
+        public async Task VerifyUseAzureMonitor(bool enableLiveMetrics, bool enableTraceExport)
         {
             var serviceCollection = new ServiceCollection();
             serviceCollection.AddOpenTelemetry()
                 .UseAzureMonitor(options => {
                     options.ConnectionString = TestConnectionString;
                     options.EnableLiveMetrics = enableLiveMetrics;
+                    options.EnableTraceExport = enableTraceExport;
                 });
 
-            using var serviceProvider = serviceCollection.BuildServiceProvider();
+            using ServiceProvider serviceProvider = serviceCollection.BuildServiceProvider();
             await StartHostedServicesAsync(serviceProvider);
 
             EvaluationHelper.EvaluateTracerProvider(
                 serviceProvider: serviceProvider,
                 expectedLiveMetricsProcessor: enableLiveMetrics,
                 expectedProfilingSessionTraceProcessor: true,
-                hasInstrumentations: true);
+                hasInstrumentations: true,
+                expectedAzureMonitorTraceExporter: enableTraceExport);
 
             EvaluationHelper.EvaluateMeterProvider(serviceProvider);
 
             EvaluationHelper.EvaluateLoggerProvider(serviceProvider, enableLiveMetrics);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task VerifyDistroTraceExportPreservesMetricsAndLogs(bool enableTraceExport)
+        {
+            string[] expectedTraceNames = [];
+            if (enableTraceExport)
+                expectedTraceNames = ["dropped", "included"];
+
+            TraceExportScenarioResult result = await RunTraceExportScenarioAsync(
+                builder => builder.UseAzureMonitor(options =>
+                {
+                    options.ConnectionString = TestConnectionString;
+                    options.DisableOfflineStorage = true;
+                    options.EnableLiveMetrics = false;
+                    options.EnableTraceExport = enableTraceExport;
+                    options.SamplingRatio = 1.0F;
+                    options.TracesPerSecond = null;
+                }),
+                expectedDistroTraceExporter: enableTraceExport);
+            VerifyTraceExportResults(result, expectedTraceNames);
+        }
+
+        [Fact]
+        public async Task VerifyManualTraceExportPreservesMetricsAndLogs()
+        {
+            string[] expectedTraceNames = ["dropped", "included"];
+            TraceExportScenarioResult result = await RunTraceExportScenarioAsync(
+                builder =>
+                {
+                    builder.UseAzureMonitor(options =>
+                    {
+                        options.ConnectionString = TestConnectionString;
+                        options.DisableOfflineStorage = true;
+                        options.EnableLiveMetrics = false;
+                        options.EnableTraceExport = false;
+                        options.SamplingRatio = 1.0F;
+                        options.TracesPerSecond = null;
+                    });
+
+                    var exporter = new AzureMonitorTraceExporter(new AzureMonitorExporterOptions
+                    {
+                        ConnectionString = TestConnectionString,
+                        DisableOfflineStorage = true,
+                        SamplingRatio = 1.0F,
+                        TracesPerSecond = null
+                    });
+                    builder.WithTracing(tracing => tracing.AddProcessor(new BatchActivityExportProcessor(exporter)));
+                },
+                expectedDistroTraceExporter: false,
+                expectedManualTraceExporter: true);
+            VerifyTraceExportResults(result, expectedTraceNames);
+        }
+
+        [Fact]
+        public async Task VerifyStandardMetricsStillObserveActivitiesWhenCustomProcessorOmitsThem()
+        {
+            var selectionTag = "selected";
+            TraceExportScenarioResult result = await RunTraceExportScenarioAsync(
+                builder =>
+                {
+                    builder.UseAzureMonitor(options =>
+                    {
+                        options.ConnectionString = TestConnectionString;
+                        options.DisableOfflineStorage = true;
+                        options.EnableLiveMetrics = false;
+                        options.EnableTraceExport = false;
+                        options.SamplingRatio = 1.0F;
+                        options.TracesPerSecond = null;
+                    });
+
+                    var exporter = new AzureMonitorTraceExporter(new AzureMonitorExporterOptions
+                    {
+                        ConnectionString = TestConnectionString,
+                        DisableOfflineStorage = true,
+                        SamplingRatio = 1.0F,
+                        TracesPerSecond = null
+                    });
+                    builder.WithTracing(tracing => tracing.AddProcessor(new SelectedActivityExportProcessor(exporter, selectionTag)));
+                },
+                expectedDistroTraceExporter: false);
+            VerifyTraceExportResults(result, ["included"]);
+        }
+
+        private static async Task<TraceExportScenarioResult> RunTraceExportScenarioAsync(
+            Action<OpenTelemetryBuilder> configure,
+            bool expectedDistroTraceExporter,
+            bool expectedManualTraceExporter = false)
+        {
+            var telemetryItems = new List<Exporter.Models.TelemetryItem>();
+            // Capture telemetry in memory instead of sending it to Azure.
+            Exporter.Internals.TransmitterFactory.Instance.Set(
+                TestConnectionString,
+                new Exporter.Tests.CommonTestFramework.MockTransmitter(telemetryItems));
+
+            var sourceName = "TraceExportSwitchTest";
+            var meterName = "TraceExportSwitchTest.Meter";
+            var serviceName = "custom-trace-export-service";
+            var serviceCollection = new ServiceCollection();
+            OpenTelemetryBuilder builder = serviceCollection.AddOpenTelemetry();
+            configure(builder);
+            builder.WithTracing(tracing => tracing.AddSource(sourceName))
+                .WithMetrics(metrics => metrics.AddMeter(meterName))
+                .ConfigureResource(resource => resource.AddService(serviceName));
+
+            // Listen before provider startup so standard metrics and performance counters are observed.
+            using var measurements = new DistroMeasurementListener(serviceName);
+            using var meter = new Meter(meterName);
+            Counter<long> counter = meter.CreateCounter<long>("custom-counter");
+            using ServiceProvider serviceProvider = serviceCollection.BuildServiceProvider();
+            await StartHostedServicesAsync(serviceProvider);
+
+            // Check which distro processors and exporters were registered before creating activities.
+            EvaluationHelper.EvaluateTracerProvider(
+                serviceProvider: serviceProvider,
+                expectedLiveMetricsProcessor: false,
+                expectedProfilingSessionTraceProcessor: true,
+                hasInstrumentations: true,
+                expectedAzureMonitorTraceExporter: expectedDistroTraceExporter || expectedManualTraceExporter,
+                expectedRateLimitedSampler: false,
+                expectedDistroTraceExporter: expectedDistroTraceExporter);
+            EvaluationHelper.EvaluateMeterProvider(serviceProvider);
+            EvaluationHelper.EvaluateLoggerProvider(serviceProvider);
+
+            // Create activities for trace processing, tagging them for the selecting processor.
+            var droppedName = "dropped";
+            var selectedName = "included";
+            var selectionTag = "selected";
+            var activityContexts = new Dictionary<string, ActivityContext>();
+            int firstDependencyMeasurements;
+            using (var activitySource = new ActivitySource(sourceName))
+            {
+                using (Activity? droppedActivity = activitySource.StartActivity(droppedName, ActivityKind.Internal))
+                {
+                    Assert.NotNull(droppedActivity);
+                    activityContexts.Add(droppedName, droppedActivity.Context);
+                    droppedActivity.SetTag(selectionTag, false);
+                    droppedActivity.SetStatus(ActivityStatusCode.Error);
+                }
+                firstDependencyMeasurements = measurements.DependencyMeasurements;
+
+                using (Activity? selectedActivity = activitySource.StartActivity(selectedName, ActivityKind.Internal))
+                {
+                    Assert.NotNull(selectedActivity);
+                    activityContexts.Add(selectedName, selectedActivity.Context);
+                    selectedActivity.SetTag(selectionTag, true);
+                }
+            }
+
+            // Record an application metric and log to verify their separate export paths.
+            counter.Add(100);
+            serviceProvider.GetRequiredService<ILoggerFactory>().CreateLogger(sourceName).LogWarning("custom log");
+            Assert.True(serviceProvider.GetRequiredService<TracerProvider>().ForceFlush());
+            Assert.True(serviceProvider.GetRequiredService<MeterProvider>().ForceFlush());
+            Assert.True(serviceProvider.GetRequiredService<LoggerProvider>().ForceFlush());
+            // Collect observable performance counter measurements from the test listener.
+            measurements.RecordObservableInstruments();
+
+            lock (telemetryItems)
+            {
+                return new TraceExportScenarioResult([.. telemetryItems], activityContexts, firstDependencyMeasurements,
+                    measurements.DependencyMeasurements, measurements.PerformanceMeasurements, serviceName);
+            }
+        }
+
+        private static void VerifyTraceExportResults(
+            TraceExportScenarioResult result,
+            string[] expectedTraceNames)
+        {
+            // Each activity contributes to standard metrics, including one omitted by the custom processor.
+            Assert.Equal(1, result.FirstDependencyMeasurements);
+            Assert.Equal(2, result.DependencyMeasurements);
+            Assert.True(result.PerformanceMeasurements > 0);
+
+            // Check counts and names to detect unwanted or duplicate traces.
+            Exporter.Models.TelemetryItem[] exportedTraces = result.TelemetryItems.Where(item => item.Name == "RemoteDependency").ToArray();
+            string[] traceNames = exportedTraces.Select(item => Assert.IsType<Exporter.Models.RemoteDependencyData>(item.Data.BaseData).Name)
+                .OrderBy(name => name).ToArray();
+            Assert.Equal(expectedTraceNames.Length, exportedTraces.Length);
+            Assert.Equal(expectedTraceNames, traceNames);
+            Assert.All(exportedTraces, trace =>
+            {
+                Exporter.Models.RemoteDependencyData data = Assert.IsType<Exporter.Models.RemoteDependencyData>(trace.Data.BaseData);
+                ActivityContext context = result.ActivityContexts[data.Name!];
+                Assert.Equal(context.SpanId.ToHexString(), data.Id);
+                Assert.Equal("InProc", data.Type);
+                Assert.Equal(data.Name != "dropped", data.Success);
+                Assert.Equal(context.TraceId.ToHexString(), trace.Tags["ai.operation.id"]);
+                Assert.Equal(result.ServiceName, trace.Tags["ai.cloud.role"]);
+                Assert.Null(trace.SampleRate);
+            });
+            // Verify the regular metric and log were each exported once.
+            Exporter.Models.MetricDataPoint metric = Assert.Single(result.TelemetryItems.Select(item => item.Data.BaseData).OfType<Exporter.Models.MetricsData>()
+                .SelectMany(data => data.Metrics).Where(point => point.Name == "custom-counter"));
+            Assert.Equal(100, metric.Value);
+            Assert.Single(result.TelemetryItems.Select(item => item.Data.BaseData).OfType<Exporter.Models.MessageData>()
+                .Where(data => data.Message == "custom log"));
+        }
+
+        [Theory]
+        [InlineData(true, true, 2)]
+        [InlineData(true, false, 2)]
+        [InlineData(false, true, 1)]
+        [InlineData(false, false, 1)]
+        public async Task VerifyManualExporterOptionDoesNotDisableExplicitlyRegisteredExporter(bool enableDirectExport, bool enableManualExporterOption, int expectedTraceCount)
+        {
+            var telemetryItems = new List<Exporter.Models.TelemetryItem>();
+            // Capture telemetry in memory instead of sending it to Azure.
+            Exporter.Internals.TransmitterFactory.Instance.Set(
+                TestConnectionString,
+                new Exporter.Tests.CommonTestFramework.MockTransmitter(telemetryItems));
+
+            // The manual exporter's option does not control its explicit processor registration.
+            var exporter = new AzureMonitorTraceExporter(new AzureMonitorExporterOptions
+            {
+                ConnectionString = TestConnectionString,
+                DisableOfflineStorage = true,
+                EnableTraceExport = enableManualExporterOption
+            });
+            var sourceName = "ManualExporterOptionTest";
+            var services = new ServiceCollection();
+            services.AddOpenTelemetry()
+                .UseAzureMonitor(options =>
+                {
+                    options.ConnectionString = TestConnectionString;
+                    options.DisableOfflineStorage = true;
+                    options.EnableLiveMetrics = false;
+                    options.EnableTraceExport = enableDirectExport;
+                    options.SamplingRatio = 1.0F;
+                    options.TracesPerSecond = null;
+                })
+                .WithTracing(builder => builder.AddSource(sourceName).AddProcessor(new BatchActivityExportProcessor(exporter)));
+
+            using ServiceProvider serviceProvider = services.BuildServiceProvider();
+            await StartHostedServicesAsync(serviceProvider);
+            var activityName = "manual-export-test";
+            ActivityContext activityContext;
+            using (var source = new ActivitySource(sourceName))
+            using (Activity? activity = source.StartActivity(activityName, ActivityKind.Internal))
+            {
+                Assert.NotNull(activity);
+                activityContext = activity.Context;
+            }
+
+            // Count dependency trace records for this activity, not metric telemetry.
+            Assert.True(serviceProvider.GetRequiredService<TracerProvider>().ForceFlush());
+            lock (telemetryItems)
+            {
+                Exporter.Models.TelemetryItem[] traces = telemetryItems.Where(item => item.Data.BaseData is Exporter.Models.RemoteDependencyData data
+                    && data.Name == activityName).ToArray();
+                Assert.Equal(expectedTraceCount, traces.Length);
+                Assert.All(traces, trace =>
+                {
+                    Assert.Equal("RemoteDependencyData", trace.Data.BaseType);
+                    Assert.Equal(activityContext.SpanId.ToHexString(), Assert.IsType<Exporter.Models.RemoteDependencyData>(trace.Data.BaseData).Id);
+                    Assert.Equal(activityContext.TraceId.ToHexString(), trace.Tags["ai.operation.id"]);
+                });
+            }
+        }
+
+        [Fact]
+        public async Task VerifyRecordOnlyActivityProducesStandardMetricWithManualTraceExporter()
+        {
+            var telemetryItems = new List<Exporter.Models.TelemetryItem>();
+            // Capture telemetry in memory instead of sending it to Azure.
+            Exporter.Internals.TransmitterFactory.Instance.Set(
+                TestConnectionString,
+                new Exporter.Tests.CommonTestFramework.MockTransmitter(telemetryItems));
+
+            // Register an exporter independently of the direct exporter disabled below.
+            var exporter = new AzureMonitorTraceExporter(new AzureMonitorExporterOptions
+            {
+                ConnectionString = TestConnectionString,
+                DisableOfflineStorage = true
+            });
+            var sourceName = "HeadSamplingWithManualExporter";
+            var serviceName = "record-only-metric-test";
+            var services = new ServiceCollection();
+            services.AddOpenTelemetry()
+                .UseAzureMonitor(options =>
+                {
+                    options.ConnectionString = TestConnectionString;
+                    options.DisableOfflineStorage = true;
+                    options.EnableLiveMetrics = false;
+                    options.EnableTraceExport = false;
+                    // Use 0% head sampling so activities are recorded but not marked for trace export.
+                    // Clear the default rate limit so it does not override the sampling ratio.
+                    options.SamplingRatio = 0.0F;
+                    options.TracesPerSecond = null;
+                })
+                // Attach a batch processor and exporter similar to the disabled automatic trace export path.
+                .WithTracing(builder => builder.AddSource(sourceName).AddProcessor(new BatchActivityExportProcessor(exporter)))
+                .ConfigureResource(resource => resource.AddService(serviceName));
+
+            using var measurements = new DistroMeasurementListener(serviceName);
+            using ServiceProvider serviceProvider = services.BuildServiceProvider();
+            await StartHostedServicesAsync(serviceProvider);
+
+            // The 0% head sampler records the activity but does not mark it for trace export.
+            using (var source = new ActivitySource(sourceName))
+            using (Activity? activity = source.StartActivity("TestActivity", ActivityKind.Internal))
+            {
+                Assert.NotNull(activity);
+                Assert.True(activity.IsAllDataRequested);
+                Assert.False(activity.Recorded);
+            }
+
+            // Check that standard metrics observe the activity and the batch exporter omits it.
+            Assert.Equal(1, measurements.DependencyMeasurements);
+            Assert.True(serviceProvider.GetRequiredService<TracerProvider>().ForceFlush());
+            lock (telemetryItems)
+            {
+                Assert.DoesNotContain(telemetryItems, item => item.Name == "RemoteDependency");
+            }
         }
 
         [Theory]
@@ -227,36 +552,92 @@ namespace Azure.Monitor.OpenTelemetry.AspNetCore.Tests
                 });
             }
 
-            using var serviceProvider = serviceCollection.BuildServiceProvider();
+            using ServiceProvider serviceProvider = serviceCollection.BuildServiceProvider();
             await StartHostedServicesAsync(serviceProvider);
 
             EvaluationHelper.EvaluateTracerProviderSampler(serviceProvider, isRateLimitedSampler);
         }
 
         [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public async Task VerifyUseAzureMonitorExporter(bool enableLiveMetrics)
+        [InlineData(true, true)]
+        [InlineData(false, true)]
+        [InlineData(true, false)]
+        [InlineData(false, false)]
+        public async Task VerifyUseAzureMonitorExporter(bool enableLiveMetrics, bool enableTraceExport)
         {
             var serviceCollection = new ServiceCollection();
             serviceCollection.AddOpenTelemetry()
                 .UseAzureMonitorExporter(options => {
                     options.ConnectionString = TestConnectionString;
                     options.EnableLiveMetrics = enableLiveMetrics;
+                    options.EnableTraceExport = enableTraceExport;
                 });
 
-            using var serviceProvider = serviceCollection.BuildServiceProvider();
+            using ServiceProvider serviceProvider = serviceCollection.BuildServiceProvider();
             await StartHostedServicesAsync(serviceProvider);
 
             EvaluationHelper.EvaluateTracerProvider(
                 serviceProvider: serviceProvider,
                 expectedLiveMetricsProcessor: enableLiveMetrics,
                 expectedProfilingSessionTraceProcessor: false,
-                hasInstrumentations: false);
+                hasInstrumentations: false,
+                expectedAzureMonitorTraceExporter: enableTraceExport);
 
             EvaluationHelper.EvaluateMeterProvider(serviceProvider);
 
             EvaluationHelper.EvaluateLoggerProvider(serviceProvider, enableLiveMetrics);
+        }
+
+        [Theory]
+        [InlineData(true, 1)]
+        [InlineData(false, 0)]
+        public async Task VerifyUseAzureMonitorExporterTraceExportSwitch(bool enableTraceExport, int expectedTraceCount)
+        {
+            var connectionString = "InstrumentationKey=unitTest-exporter-trace-switch";
+            var telemetryItems = new List<Exporter.Models.TelemetryItem>();
+            // Capture telemetry in memory instead of sending it to Azure.
+            Exporter.Internals.TransmitterFactory.Instance.Set(
+                connectionString,
+                new Exporter.Tests.CommonTestFramework.MockTransmitter(telemetryItems));
+
+            var sourceName = "ExporterTraceSwitchTest";
+            var services = new ServiceCollection();
+            services.AddOpenTelemetry()
+                .UseAzureMonitorExporter(options =>
+                {
+                    options.ConnectionString = connectionString;
+                    options.DisableOfflineStorage = true;
+                    options.EnableLiveMetrics = false;
+                    options.EnableTraceExport = enableTraceExport;
+                    options.SamplingRatio = 1.0F;
+                    options.TracesPerSecond = null;
+                })
+                .WithTracing(builder => builder.AddSource(sourceName));
+
+            using ServiceProvider serviceProvider = services.BuildServiceProvider();
+            await StartHostedServicesAsync(serviceProvider);
+            var activityName = "exporter-trace-switch-test";
+            ActivityContext activityContext;
+            using (var source = new ActivitySource(sourceName))
+            using (Activity? activity = source.StartActivity(activityName, ActivityKind.Internal))
+            {
+                Assert.NotNull(activity);
+                activityContext = activity.Context;
+            }
+
+            // Count trace records for this activity, not standard metric telemetry.
+            Assert.True(serviceProvider.GetRequiredService<TracerProvider>().ForceFlush());
+            lock (telemetryItems)
+            {
+                Exporter.Models.TelemetryItem[] traces = telemetryItems.Where(item => item.Data.BaseData is Exporter.Models.RemoteDependencyData data
+                    && data.Name == activityName).ToArray();
+                Assert.Equal(expectedTraceCount, traces.Length);
+                Assert.All(traces, trace =>
+                {
+                    Assert.Equal(activityContext.SpanId.ToHexString(), Assert.IsType<Exporter.Models.RemoteDependencyData>(trace.Data.BaseData).Id);
+                    Assert.Equal(activityContext.TraceId.ToHexString(), trace.Tags["ai.operation.id"]);
+                });
+            }
         }
 
         private static async Task StartHostedServicesAsync(ServiceProvider serviceProvider)
@@ -274,12 +655,13 @@ namespace Azure.Monitor.OpenTelemetry.AspNetCore.Tests
             {
                 public bool foundProfilingSessionTraceProcessor;
                 public bool foundAzureMonitorTraceExporter;
+                public bool foundDistroTraceExporter;
                 public bool foundLiveMetricsProcessor;
                 public bool foundStandardMetricsExtractionProcessor;
                 public bool foundMainAgentAttributionSpanProcessor;
             }
 
-            public static void EvaluateTracerProvider(IServiceProvider serviceProvider, bool expectedLiveMetricsProcessor, bool expectedProfilingSessionTraceProcessor, bool hasInstrumentations)
+            public static void EvaluateTracerProvider(IServiceProvider serviceProvider, bool expectedLiveMetricsProcessor, bool expectedProfilingSessionTraceProcessor, bool hasInstrumentations, bool expectedAzureMonitorTraceExporter = true, bool expectedRateLimitedSampler = true, bool? expectedDistroTraceExporter = null)
             {
                 var tracerProvider = serviceProvider.GetRequiredService<TracerProvider>();
                 Assert.NotNull(tracerProvider);
@@ -297,13 +679,15 @@ namespace Azure.Monitor.OpenTelemetry.AspNetCore.Tests
                 WalkTracerCompositeProcessor(processor, variables);
                 Assert.Equal(expectedLiveMetricsProcessor, variables.foundLiveMetricsProcessor);
                 Assert.True(variables.foundStandardMetricsExtractionProcessor);
-                Assert.True(variables.foundAzureMonitorTraceExporter);
+                Assert.Equal(expectedAzureMonitorTraceExporter, variables.foundAzureMonitorTraceExporter);
+                if (expectedDistroTraceExporter.HasValue)
+                    Assert.Equal(expectedDistroTraceExporter.Value, variables.foundDistroTraceExporter);
                 Assert.Equal(expectedProfilingSessionTraceProcessor, variables.foundProfilingSessionTraceProcessor);
                 Assert.True(variables.foundMainAgentAttributionSpanProcessor);
 
                 // Validate Sampler
                 // The default TracesPerSecond is 5.0, so we expect RateLimitedSampler by default
-                EvaluationHelper.EvaluateTracerProviderSampler(serviceProvider, true);
+                EvaluationHelper.EvaluateTracerProviderSampler(serviceProvider, expectedRateLimitedSampler);
 
                 // Validate Instrumentations
                 var instrumentationsProperty = tracerProvider.GetType().GetProperty("Instrumentations", BindingFlags.NonPublic | BindingFlags.Instance);
@@ -491,6 +875,8 @@ namespace Azure.Monitor.OpenTelemetry.AspNetCore.Tests
                             if (exporter is AzureMonitorTraceExporter)
                             {
                                 variables.foundAzureMonitorTraceExporter = true;
+                                if (processorType.Name == nameof(Exporter.Internals.AzureMonitorBatchActivityExportProcessor))
+                                    variables.foundDistroTraceExporter = true;
                             }
                         }
                         else if (processorType.Name.Contains("CompositeProcessor"))
@@ -501,6 +887,80 @@ namespace Azure.Monitor.OpenTelemetry.AspNetCore.Tests
                     }
 
                     currentNode = nextProperty!.GetValue(currentNode);
+                }
+            }
+        }
+
+        private sealed class TraceExportScenarioResult(
+            Exporter.Models.TelemetryItem[] telemetryItems, Dictionary<string, ActivityContext> activityContexts,
+            int firstDependencyMeasurements, int dependencyMeasurements, int performanceMeasurements, string serviceName)
+        {
+            public Exporter.Models.TelemetryItem[] TelemetryItems { get; } = telemetryItems;
+            public Dictionary<string, ActivityContext> ActivityContexts { get; } = activityContexts;
+            public int FirstDependencyMeasurements { get; } = firstDependencyMeasurements;
+            public int DependencyMeasurements { get; } = dependencyMeasurements;
+            public int PerformanceMeasurements { get; } = performanceMeasurements;
+            public string ServiceName { get; } = serviceName;
+        }
+
+        private sealed class DistroMeasurementListener : IDisposable
+        {
+            private readonly MeterListener _listener;
+            private int _dependencyMeasurements;
+            private int _performanceMeasurements;
+
+            public DistroMeasurementListener(string serviceName)
+            {
+                _listener = new()
+                {
+                    InstrumentPublished = (instrument, listener) =>
+                    {
+                        if (instrument.Meter.Name == Exporter.Internals.StandardMetricConstants.StandardMetricMeterName ||
+                            instrument.Meter.Name == Exporter.Internals.PerfCounterConstants.PerfCounterMeterName)
+                            listener.EnableMeasurementEvents(instrument);
+                    }
+                };
+                _listener.SetMeasurementEventCallback<double>((instrument, measurement, tags, state) =>
+                {
+                    if (instrument.Name == Exporter.Internals.StandardMetricConstants.DependencyDurationInstrumentName)
+                    {
+                        foreach (var tag in tags)
+                        {
+                            if (tag.Key == Exporter.Internals.StandardMetricConstants.CloudRoleNameKey && Equals(tag.Value, serviceName))
+                            {
+                                Interlocked.Increment(ref _dependencyMeasurements);
+                            }
+                        }
+                    }
+                });
+                _listener.SetMeasurementEventCallback<long>((instrument, measurement, tags, state) =>
+                {
+                    if (instrument.Name == Exporter.Internals.PerfCounterConstants.ProcessPrivateBytesInstrumentationName)
+                    {
+                        Interlocked.Increment(ref _performanceMeasurements);
+                    }
+                });
+                _listener.Start();
+            }
+
+            public int DependencyMeasurements => Volatile.Read(ref _dependencyMeasurements);
+
+            public int PerformanceMeasurements => Volatile.Read(ref _performanceMeasurements);
+
+            public void RecordObservableInstruments() => _listener.RecordObservableInstruments();
+
+            public void Dispose() => _listener.Dispose();
+        }
+
+        private class SelectedActivityExportProcessor(AzureMonitorTraceExporter exporter, string selectionTag)
+            : BatchActivityExportProcessor(exporter)
+        {
+            public override void OnEnd(Activity activity)
+            {
+                // Forward only activities marked for export by this test.
+                if (activity.GetTagItem(selectionTag) is true)
+                {
+                    base.OnEnd(activity);
                 }
             }
         }

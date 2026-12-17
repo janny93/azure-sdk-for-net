@@ -170,6 +170,15 @@ OTEL_TRACES_SAMPLER_ARG=0.5
 
 **Note**: When both `TracesPerSecond` and `SamplingRatio` are configured, `TracesPerSecond` takes precedence.
 
+#### Disabling the built-in trace exporter
+
+Direct trace export can be disabled by setting `options.EnableTraceExport = false`.
+This setting controls the distro's automatic registration; it does not disable manually registered processors or exporters constructed with `AzureMonitorExporterOptions`.
+
+A separately registered trace processor can export activities, but enabling both export paths can produce duplicates. For an Azure exporter to receive the provider's resource, register it through a provider-associated processor such as `BatchActivityExportProcessor`. A custom processor must manage its own buffering, error handling, flush, shutdown, and any offline persistence. Do not also call a signal-specific Azure exporter helper or another `UseAzureMonitorExporter` registration; those combinations are guarded as unsupported.
+
+Existing sampling behavior and multi-endpoint routing restrictions, including suppression of Live Metrics and standard metrics, are unchanged.
+
 #### Adding Custom ActivitySource to Traces
 
 ```C#

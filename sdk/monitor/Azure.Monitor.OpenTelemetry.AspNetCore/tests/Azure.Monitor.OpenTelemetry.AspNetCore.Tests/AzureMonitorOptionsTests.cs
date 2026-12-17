@@ -398,6 +398,53 @@ namespace Azure.Monitor.OpenTelemetry.AspNetCore.Tests
         }
 
         [Fact]
+        public void AzureMonitorOptions_EnableTraceExport_DefaultValue_IsTrue()
+        {
+            // Arrange and Act
+            var options = new AzureMonitorOptions();
+
+            // Assert - Ensure the distro defaults to direct trace export
+            Assert.True(options.EnableTraceExport);
+        }
+
+        [Fact]
+        public void AzureMonitorExporterOptions_EnableTraceExport_DefaultValue_IsTrue()
+        {
+            // Arrange and Act
+            var options = new AzureMonitorExporterOptions();
+
+            // Assert - Ensure the exporter registration defaults to direct trace export
+            Assert.True(options.EnableTraceExport);
+        }
+
+        [Fact]
+        public void UseAzureMonitor_DisableTraceExport_PropagatesWithoutChangingOtherSignals()
+        {
+            // Arrange
+            var serviceCollection = new ServiceCollection();
+
+            // Act - Disable direct trace export through the distro options
+            serviceCollection.AddOpenTelemetry()
+                .UseAzureMonitor(options =>
+                {
+                    options.ConnectionString = TestConnectionString;
+                    options.DisableOfflineStorage = true;
+                    options.EnableTraceExport = false;
+                });
+
+            using ServiceProvider serviceProvider = serviceCollection.BuildServiceProvider();
+
+            // Assert - The exporter receives the setting without changing other feature defaults
+            AzureMonitorOptions azureMonitorOptions = serviceProvider.GetRequiredService<IOptionsMonitor<AzureMonitorOptions>>().Get(Options.DefaultName);
+            AzureMonitorExporterOptions exporterOptions = serviceProvider.GetRequiredService<IOptionsMonitor<AzureMonitorExporterOptions>>().Get(Options.DefaultName);
+            Assert.False(azureMonitorOptions.EnableTraceExport);
+            Assert.False(exporterOptions.EnableTraceExport);
+            Assert.True(exporterOptions.EnableLiveMetrics);
+            Assert.True(exporterOptions.EnableStandardMetrics);
+            Assert.True(exporterOptions.EnablePerformanceCounters);
+        }
+
+        [Fact]
         public void UseAzureMonitor_WithoutConfiguration_UsesDefaultValue()
         {
             // Arrange

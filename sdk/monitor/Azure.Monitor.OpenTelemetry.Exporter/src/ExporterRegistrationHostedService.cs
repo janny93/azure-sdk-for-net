@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
@@ -70,11 +71,15 @@ namespace Azure.Monitor.OpenTelemetry.Exporter
 
                 // TODO: Add Ai Sampler.
                 tracerProvider.AddProcessor(new MainAgentAttributionSpanProcessor());
-                tracerProvider.AddProcessor(new CompositeProcessor<Activity>(new BaseProcessor<Activity>[]
+                var processors = new List<BaseProcessor<Activity>>
                 {
-                    new StandardMetricsExtractionProcessor(new AzureMonitorMetricExporter(exporterOptions), exporterOptions),
-                    new AzureMonitorBatchActivityExportProcessor(new AzureMonitorTraceExporter(exporterOptions))
-                }));
+                    new StandardMetricsExtractionProcessor(new AzureMonitorMetricExporter(exporterOptions), exporterOptions)
+                };
+                if (exporterOptions.EnableTraceExport)
+                {
+                    processors.Add(new AzureMonitorBatchActivityExportProcessor(new AzureMonitorTraceExporter(exporterOptions)));
+                }
+                tracerProvider.AddProcessor(new CompositeProcessor<Activity>(processors));
             }
 
             var loggerProvider = serviceProvider!.GetService<LoggerProvider>();

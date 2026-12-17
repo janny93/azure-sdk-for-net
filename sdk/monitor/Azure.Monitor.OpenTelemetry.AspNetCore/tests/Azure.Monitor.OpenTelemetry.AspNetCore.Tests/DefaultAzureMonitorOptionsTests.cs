@@ -33,6 +33,23 @@ namespace Azure.Monitor.OpenTelemetry.AspNetCore.Tests
             Assert.True(azureMonitorOptions.EnableTraceBasedLogsSampler);
         }
 
+        [Fact]
+        public void VerifyConfigure_TraceExportFromConfiguration()
+        {
+            // Arrange - Set the switch in the distro's configuration section
+            IConfigurationRoot configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["AzureMonitor:EnableTraceExport"] = "false"
+            }).Build();
+            var options = new AzureMonitorOptions();
+
+            // Act
+            new DefaultAzureMonitorOptions(configuration).Configure(options);
+
+            // Assert
+            Assert.False(options.EnableTraceExport);
+        }
+
 #if NET
         [Fact]
         public void VerifyConfigure_ViaJson()

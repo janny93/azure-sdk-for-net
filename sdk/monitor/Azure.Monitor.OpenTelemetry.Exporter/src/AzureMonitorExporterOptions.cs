@@ -34,6 +34,15 @@ namespace Azure.Monitor.OpenTelemetry.Exporter
         public TokenCredential Credential { get; set; }
 
         /// <summary>
+        /// Gets or sets a value indicating whether <c>UseAzureMonitorExporter</c> enables direct trace export.
+        /// Default is true.
+        /// </summary>
+        /// <remarks>
+        /// This option does not disable manually registered processors or manually constructed exporters.
+        /// </remarks>
+        public bool EnableTraceExport { get; set; } = true;
+
+        /// <summary>
         /// Gets or sets the ratio of telemetry items to be sampled. The value must be between 0.0F and 1.0F, inclusive.
         /// For example, specifying 0.4 means that 40% of traces are sampled and 60% are dropped.
         /// </summary>
